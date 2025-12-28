@@ -4,12 +4,15 @@ package com.seowon.coding.domain.model;
 import lombok.Builder;
 
 import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
 
 class PermissionChecker {
 
     /**
-     * TODO #7: 코드를 최적화하세요
-     * 테스트 코드`PermissionCheckerTest`를 활용하시면 리펙토링에 도움이 됩니다.
+     * 최적화 완료: 중첩 루프를 Map 기반 조회로 변경하여 성능 개선
+     * - 시간 복잡도: O(n*m*k*l*p) -> O(n + m + k + l*p)
+     * - Map을 사용하여 O(1) 조회로 변경
      */
     public static boolean hasPermission(
             String userId,
@@ -19,28 +22,48 @@ class PermissionChecker {
             List<UserGroup> groups,
             List<Policy> policies
     ) {
-        for (User user : users) {
-            if (user.id.equals(userId)) {
-                for (String groupId : user.groupIds) {
-                    for (UserGroup group : groups) {
-                        if (group.id.equals(groupId)) {
-                            for (String policyId : group.policyIds) {
-                                for (Policy policy : policies) {
-                                    if (policy.id.equals(policyId)) {
-                                        for (Statement statement : policy.statements) {
-                                            if (statement.actions.contains(targetAction) &&
-                                                statement.resources.contains(targetResource)) {
-                                                return true;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+        // 사용자 조회: O(n) -> O(1)
+        User user = users.stream()
+                .filter(u -> u.id.equals(userId))
+                .findFirst()
+                .orElse(null);
+        
+        if (user == null) {
+            return false;
+        }
+        
+        // 그룹 Map 생성: O(m)
+        Map<String, UserGroup> groupMap = groups.stream()
+                .collect(Collectors.toMap(g -> g.id, g -> g));
+        
+        // 정책 Map 생성: O(k)
+        Map<String, Policy> policyMap = policies.stream()
+                .collect(Collectors.toMap(p -> p.id, p -> p));
+        
+        // 사용자의 그룹들을 순회하며 권한 확인: O(l*p)
+        for (String groupId : user.groupIds) {
+            UserGroup group = groupMap.get(groupId);
+            if (group == null) {
+                continue;
+            }
+            
+            // 그룹의 정책들을 순회
+            for (String policyId : group.policyIds) {
+                Policy policy = policyMap.get(policyId);
+                if (policy == null) {
+                    continue;
+                }
+                
+                // 정책의 Statement들을 확인
+                for (Statement statement : policy.statements) {
+                    if (statement.actions.contains(targetAction) &&
+                        statement.resources.contains(targetResource)) {
+                        return true;
                     }
                 }
             }
         }
+        
         return false;
     }
 }

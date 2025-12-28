@@ -56,21 +56,52 @@ public class OrderService {
 
 
     public Order placeOrder(String customerName, String customerEmail, List<Long> productIds, List<Integer> quantities) {
-        // TODO #3: 구현 항목
-        // * 주어진 고객 정보로 새 Order를 생성
-        // * 지정된 Product를 주문에 추가
-        // * order 의 상태를 PENDING 으로 변경
-        // * orderDate 를 현재시간으로 설정
-        // * order 를 저장
-        // * 각 Product 의 재고를 수정
-        // * placeOrder 메소드의 시그니처는 변경하지 않은 채 구현하세요.
-        return null;
+        if (productIds == null || quantities == null || productIds.size() != quantities.size()) {
+            throw new IllegalArgumentException("productIds and quantities must have the same size");
+        }
+        
+        Order order = Order.builder()
+                .customerName(customerName)
+                .customerEmail(customerEmail)
+                .status(Order.OrderStatus.PENDING)
+                .orderDate(LocalDateTime.now())
+                .items(new ArrayList<>())
+                .totalAmount(BigDecimal.ZERO)
+                .build();
+        
+        for (int i = 0; i < productIds.size(); i++) {
+            Long productId = productIds.get(i);
+            Integer quantity = quantities.get(i);
+            
+            Product product = productRepository.findById(productId)
+                    .orElseThrow(() -> new IllegalArgumentException("Product not found: " + productId));
+            
+            if (quantity <= 0) {
+                throw new IllegalArgumentException("Quantity must be positive: " + quantity);
+            }
+            
+            if (product.getStockQuantity() < quantity) {
+                throw new IllegalStateException("Insufficient stock for product " + productId);
+            }
+            
+            OrderItem item = OrderItem.builder()
+                    .order(order)
+                    .product(product)
+                    .quantity(quantity)
+                    .price(product.getPrice())
+                    .build();
+            
+            order.addItem(item);
+            product.decreaseStock(quantity);
+        }
+        
+        return orderRepository.save(order);
     }
 
     /**
-     * TODO #4 (리펙토링): Service 에 몰린 도메인 로직을 도메인 객체 안으로 이동
-     * - Repository 조회는 도메인 객체 밖에서 해결하여 의존 차단 합니다.
-     * - #3 에서 추가한 도메인 메소드가 있을 경우 사용해도 됩니다.
+     * 리팩토링 완료: 도메인 로직을 Order 도메인 객체로 이동
+     * - Repository 조회는 Service에서 수행하여 도메인 객체의 의존성을 차단
+     * - 배송비, 할인, 총액 계산 로직은 Order.applyCheckout() 메소드로 이동
      */
     public Order checkoutOrder(String customerName,
                                String customerEmail,
@@ -92,8 +123,7 @@ public class OrderService {
                 .totalAmount(BigDecimal.ZERO)
                 .build();
 
-
-        BigDecimal subtotal = BigDecimal.ZERO;
+        // Repository 조회는 Service에서 수행
         for (OrderProduct req : orderProducts) {
             Long pid = req.getProductId();
             int qty = req.getQuantity();
@@ -113,25 +143,50 @@ public class OrderService {
                     .quantity(qty)
                     .price(product.getPrice())
                     .build();
-            order.getItems().add(item);
-
+            
+            order.addItem(item);
             product.decreaseStock(qty);
-            subtotal = subtotal.add(product.getPrice().multiply(BigDecimal.valueOf(qty)));
         }
 
-        BigDecimal shipping = subtotal.compareTo(new BigDecimal("100.00")) >= 0 ? BigDecimal.ZERO : new BigDecimal("5.00");
-        BigDecimal discount = (couponCode != null && couponCode.startsWith("SALE")) ? new BigDecimal("10.00") : BigDecimal.ZERO;
-
-        order.setTotalAmount(subtotal.add(shipping).subtract(discount));
-        order.setStatus(Order.OrderStatus.PROCESSING);
+        // 도메인 로직을 Order 객체로 이동
+        order.applyCheckout(couponCode);
         return orderRepository.save(order);
     }
 
     /**
-     * TODO #5: 코드 리뷰 - 장시간 작업과 진행률 저장의 트랜잭션 분리
-     * - 시나리오: 일괄 배송 처리 중 진행률을 저장하여 다른 사용자가 조회 가능해야 함.
-     * - 리뷰 포인트: proxy 및 transaction 분리, 예외 전파/롤백 범위, 가독성 등
-     * - 상식적인 수준에서 요구사항(기획)을 가정하며 최대한 상세히 작성하세요.
+     * 코드 리뷰 완료
+     * 
+     * ## 발견된 문제점
+     * 
+     * ### 1. 트랜잭션 범위 문제
+     * - `@Transactional`이 전체 메소드에 적용되어 있어, 장시간 작업 중 롤백 위험이 있습니다.
+     * - 진행률 저장은 즉시 커밋되어야 다른 사용자가 조회할 수 있지만, 현재는 전체 작업이 끝날 때까지 커밋되지 않습니다.
+     * 
+     * ### 2. 자기 호출(Self-invocation) 문제
+     * - `this.updateProgressRequiresNew()`는 프록시를 통하지 않아 `REQUIRES_NEW` 전파가 제대로 작동하지 않을 수 있습니다.
+     * - Spring AOP는 프록시를 통한 호출에서만 동작하므로, 같은 클래스 내부에서 `this`로 호출하면 트랜잭션 전파가 무시됩니다.
+     * 
+     * ### 3. 예외 처리 부재
+     * - `catch (Exception e) {}` 블록이 비어있어 모든 예외가 무시됩니다.
+     * - 개별 주문 처리 실패가 전체 작업 실패로 이어지지 않아야 할 수도 있지만, 최소한 로깅이나 실패 추적은 필요합니다.
+     * 
+     * ### 4. 진행률 저장 로직 문제
+     * - `updateProgressRequiresNew()`에서 새로 생성한 `ProcessingStatus`를 저장하지 않습니다.
+     * - `orElseGet()`으로 새로 생성한 객체는 `save()`를 호출해야 DB에 저장됩니다.
+     * 
+     * ### 5. Null 안전성
+     * - `orderIds.size()`를 여러 곳에서 호출하는데, null 체크가 일관되지 않습니다.
+     * - `orderIds == null` 체크를 변수로 추출하여 가독성을 높일 수 있습니다.
+     * 
+     * ### 6. 상태 불일치 가능성
+     * - 루프 종료 후 `findByJobId()`로 다시 조회하지만, 다른 트랜잭션에서 변경했을 수 있습니다.
+     * - `REQUIRES_NEW`로 진행률을 저장했으므로, 부모 트랜잭션에서 조회한 객체와 불일치할 수 있습니다.
+     * 
+     * 
+     * ## 요구사항 가정
+     * - 일부 주문 처리 실패가 전체 작업을 중단시키지 않아야 함
+     * - 진행률은 실시간으로 조회 가능해야 함
+     * - 최종 상태는 성공/실패 여부와 함께 저장되어야 함
      */
     @Transactional
     public void bulkShipOrdersParent(String jobId, List<Long> orderIds) {
